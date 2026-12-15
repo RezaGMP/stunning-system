@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <title>Crimson ASCII Eye — WebGL Full Parity</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body { width: 100%; height: 100%; overflow: hidden; background: #030304; user-select: none; -webkit-user-select: none; }
+        canvas { display: block; width: 100vw; height: 100vh; }
+        #err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; color: #a22; font: 13px monospace; text-align: left; padding: 2em; white-space: pre-wrap; background: rgba(0,0,0,0.9); z-index: 9999; }
+    </style>
+</head>
+
+<body>
+    <canvas id="c"></canvas>
+    <div id="err"></div>
+    <script>
+        (() => {
+            "use strict";
+
+            const errEl = document.getElementById("err");
+            function showError(msg) {
+                errEl.style.display = "flex";
+                errEl.textContent = msg;
+                console.error(msg);
+            }
+
+            /* ---------- CONFIG ---------- */
+            const cfg = {
+                accent: [0.62, 0.08, 0.10],
+                asciiDetail: 300,
+                eyeSize: 0.72,
+                mouseSens: 1.0,
+                autoBlink: true,
+                blinkSpeed: 0.55,
+                blinkInterval: 8.0,
+                audioReactive: true,
+                showCodeBg: false,
+                antiFlicker: false,
+            };
+
+            const RAMP_RAW = " .'`^,:;i!l><~+-_?][}{1)(|/tfjrxnvczXJCLQ0OZmwq*#MW&8%B@$";
+            const RAMP_SOFT = " .·:-=+*#%@";
+
+            /* ---------- GL INIT ---------- */
+            const canvas = document.getElementById("c");
+            const gl = canvas.getContext("webgl", {
+                alpha: false,
+                antialias: false,
+                depth: false,
+                stencil: false,
+                powerPreference: "high-performance",
+                preserveDrawingBuffer: false,
+            });
+            if (!gl) {
+                showError("WebGL context gagal dibuat. Cek: browser support, GPU acceleration, atau flag --disable-gpu.");
+                return;
+            }
+
+            /* ---------- SHADER VERTEX ---------- */
+            const VERT = `
+attribute vec2 aPos;
+void main(){
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}
+`;
+
+            /* ---------- SHADER FRAGMENT ---------- */
+            const FRAG = `
+precision highp float;
+
+uniform vec2  uRes;
+uniform float uTime;
+uniform vec2  uYawPitch;
+uniform float uPupil;
+uniform float uLidOpen;
+uniform float uBlinkVel;
+uniform float uGlitch;
+uniform float uAudioBass;
+uniform vec3  uAccent;
+uniform float uEyeSize;
+uniform float uCols;
+uniform float uRows;
+uniform float uTearGlow;
+uniform float uAntiFlicker;
+uniform float uThreat;
+uniform float uProximity;
+uniform float uBlinkPull;
+
+uniform sampler2D uAtlas;
+uniform float uAtlasCols;
+uniform float uAtlasRows;
+
+uniform sampler2D uEyeTex;
+uniform float uTexReady;
+
+/* ---------- FUNGSI TANH MANUAL (WebGL 1 tidak punya) ---------- */
+float tanh(float x) {
+  float e = exp(2.0 * clamp(x, -15.0, 15.0));
+  return (e - 1.0) / (e + 1.0);
+}
+
+float hashNoise(vec2 p, float seed){
+  return 0.5 + 0.5 * (
+    sin(p.x * 2.3 + p.y * 3.1 + seed) * 0.45 +
+    cos(p.x * 5.7 - p.y * 4.9 + seed * 1.6) * 0.30 +
+    sin(p.x * 13.1 + p.y * 11.7 - seed * 2.1) * 0.15 +
+    cos(p.x * 27.3 - p.y * 23.9 + seed * 0.7) * 0.10
+  );
+}
+
+float sstep(float e0, float e1, float x){
+  float t = clamp((x - e0) / (e1 - e0 + 1e-6), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+float sinPow(float x, float n){ return pow(abs(sin(x)), n); }
+
+void main(){
+  /* ---------- FLIP Y ---------- */
+  float pixelY = uRes.y - gl_FragCoord.y;
+  vec2  fragPx = vec2(gl_FragCoord.x, pixelY);
+
+  vec2 cellPx = vec2(uRes.x / uCols, uRes.y / uRows);
+  vec2 cellIdx = floor(fragPx / cellPx);
+  vec2 cellPxMid = (cellIdx + 0.5) * cellPx;
+
+  /* ---------- KOORDINAT MATA ---------- */
+  float unitPx = min(uRes.x * 0.5625, uRes.y) * 0.5 * uEyeSize;
+  float invUnit = 1.0 / max(10.0, unitPx);
+  float halfW = uRes.x * 0.5;
+  float halfH = uRes.y * 0.5;
+  float ax = (cellPxMid.x - halfW) * invUnit;
+  float ay = (cellPxMid.y - halfH) * invUnit;
+
+  /* ---------- VIGNETTE ---------- */
+  float nxScreen = (cellPxMid.x - halfW) / max(1.0, halfW);
+  float nyScreen = (cellPxMid.y - halfH) / max(1.0, halfH);
+  float ed = length(vec2(nxScreen * 0.92, nyScreen * 0.96));
+  float vignette = 1.0 - sstep(0.68, 1.18, ed) * 0.82;
+
+  /* ---------- TILT & ARCH ---------- */
+  float tx = ax * 0.97 + ay * 0.20;
+  float ty = -ax * 0.20 + ay * 0.97;
+  float abx = abs(tx);
+  float arch = abx < 1.46 ? pow(1.0 - (tx / 1.46) * (tx / 1.46), 0.86) : 0.0;
+
+  /* ---------- PULL MASK ---------- */
+  float pullMask = sstep(1.68, 0.95, abx) * sstep(1.55, 0.35, abs(ty));
+
+  /* ---------- SKIN NOISE ---------- */
+  float skinN = hashNoise(vec2(ax * 7.8, ay * 8.8), 2.4);
+
+  /* ---------- LASHES ---------- */
+  float lashU = sin(tx * 28.0 + sin(ty * 17.0) * 2.2)
+              + 0.62 * cos(tx * 53.0 - ty * 12.0)
+              + 0.25 * sin(tx * 89.0 + ty * 7.0);
+  float lashL = sin(tx * 24.0 - cos(ty * 15.0) * 1.9)
+              + 0.55 * cos(tx * 47.0 + ty * 11.0);
+
+  /* ---------- LID ---------- */
+  float gazeLidShift = uYawPitch.y * 0.30;
+  float cornerY = gazeLidShift * 0.22;
+  float openFactor = min(1.0, uLidOpen / 0.30);
+  float midShift = gazeLidShift * 0.38 * arch * openFactor;
+  float upperY = cornerY + midShift - uLidOpen * 0.90 * arch;
+  float lowerY = cornerY + midShift + uLidOpen * 0.78 * arch;
+  bool insideLids = (uLidOpen > 0.012) && (ty > upperY) && (ty < lowerY) && (abx < 1.46);
+
+  /* ---------- SPHERE ---------- */
+  float rSphere = 1.18;
+  float r2 = ax * ax + ay * ay;
+  float nz = r2 < rSphere * rSphere ? sqrt(rSphere * rSphere - r2) / rSphere : 0.0;
+  vec2  nxy = vec2(ax, ay) / rSphere;
+
+  float toneMode = 0.0;
+  float lum = 0.02;
+  float mixWhite = 0.0;
+
+  /* ---------- GAZE ROTATION ---------- */
+  float cyw = cos(-uYawPitch.x);
+  float syw = sin(-uYawPitch.x);
+  float cpp = cos(uYawPitch.y);
+  float spp = sin(uYawPitch.y);
+
+  float irisOuter = 0.34;
+  float pupilR = 0.132 * uPupil;
+  float invPupilFactor = (1.0 / max(0.48, uPupil) - 1.0) * 0.52;
+
+  if (insideLids) {
+    float x1 = nxy.x * cyw + nz * syw;
+    float z1 = -nxy.x * syw + nz * cyw;
+    float y2 = nxy.y * cpp - z1 * spp;
+    float z2 = nxy.y * spp + z1 * cpp;
+    float proj = 0.54 / max(0.35, z2 + 0.50);
+    float uIris = 0.50 + x1 * proj;
+    float vIris = 0.50 + y2 * proj;
+    vec2  d = vec2(uIris, vIris) - 0.5;
+    float rad = length(d);
+    float ang = atan(d.y, d.x);
+
+    if (rad >= irisOuter) {
+      float mainVeins = sinPow(ang * 15.0 + sin(rad * 24.0) * 2.3, 10.0);
+      float microVeins = 0.55 * sinPow(ang * 31.0 - cos(rad * 36.0) * 1.9, 12.0);
+      float veins = min(1.0, (mainVeins + microVeins) * sstep(irisOuter, irisOuter + 0.18, rad));
+
+      float splat = hashNoise(vec2(uIris * 28.0, vIris * 28.0), 3.1);
+      float scratch = step(0.965, abs(sin(vIris * 120.0 + cos(uIris * 18.0)))) * step(0.60, splat);
+      if (splat > 0.88 || scratch > 0.5) {
+        lum = 0.02;
+      } else {
+        float sh = clamp(0.86 - (rad - irisOuter) * 1.18 - 0.22 * (1.0 - nz), 0.18, 0.88);
+        if (veins > 0.26) {
+          toneMode = 1.0; lum = min(0.85, sh * 0.80 + veins * 0.32);
+        } else if (veins > 0.14) {
+          toneMode = 2.0; lum = sh * 0.90; mixWhite = max(0.0, 1.0 - veins * 2.4);
+        } else {
+          toneMode = 0.0; lum = sh;
+        }
+      }
+    } else if (rad < pupilR) {
+      lum = 0.01;
+    } else {
+      float warpZ = sstep(irisOuter, 0.06, rad);
+      float radW = rad * (1.0 + warpZ * invPupilFactor);
+
+      float uTex = clamp(0.50 + cos(ang) * radW, 0.02, 0.98);
+      float vTex = clamp(0.50 + sin(ang) * radW, 0.02, 0.98);
+      vec3 texCol = vec3(0.35, 0.08, 0.09);
+      if (uTexReady > 0.5) {
+        texCol = texture2D(uEyeTex, vec2(uTex, vTex)).rgb;
+      }
+      float sr = texCol.r;
+      float sg = texCol.g;
+      float sb = texCol.b;
+      float refLum = 0.30 * sr + 0.59 * sg + 0.11 * sb;
+
+      float shard =
+        sinPow(ang * 7.0  + 0.35, 11.0) * 0.82 +
+        sinPow(ang * 15.0 - 0.8,  14.0) * 0.68 +
+        sinPow(ang * 29.0 + rad * 24.0, 7.0) * 0.52 +
+        sinPow(ang * 54.0 - rad * 18.0, 9.0) * 0.32;
+
+      float dCol = rad - (pupilR + 0.045);
+      float collarette = exp(-(dCol * dCol) / 0.00055) * (0.45 + 0.55 * sin(ang * 22.0 + rad * 40.0));
+
+      float dRim = rad - (irisOuter - 0.052);
+      float rimF = exp(-(dRim * dRim) / 0.0018) * (0.45 + 0.85 * hashNoise(vec2(ang * 6.0, rad * 26.0), 1.7));
+
+      float iWhite = min(1.0, (refLum > 0.39 ? 0.90 : 0.0) + shard * 0.78 + rimF * 0.85 + collarette * 0.40);
+      float spokes =
+        sinPow(ang * 9.0 + 0.25, 6.0) * 0.72 +
+        sinPow(ang * 17.0 - 0.6, 8.0) * 0.45;
+      float innerSpokeMask = sstep(irisOuter - 0.02, pupilR + 0.03, rad);
+      float iFib = 0.36 + 0.64 * abs(sin(ang * 42.0 + sin(rad * 34.0) * 1.8));
+      float iAcc = min(0.95, (0.38 + 0.48 * sr + 0.32 * iFib + spokes * innerSpokeMask * 0.55) * (1.0 + 0.28 * uThreat));
+
+      if (iWhite >= 0.62 && (spokes * innerSpokeMask < 0.46)) {
+        toneMode = 0.0; lum = min(0.94, 0.55 + iWhite * 0.38);
+      } else if (iWhite > 0.36 && (spokes * innerSpokeMask < 0.52)) {
+        toneMode = 2.0; lum = max(iAcc, iWhite * 0.88); mixWhite = min(1.0, (iWhite - 0.28) * 1.35);
+      } else {
+        toneMode = 1.0; lum = iAcc * 0.86;
+      }
+      if (rad >= irisOuter - 0.030) { lum *= 0.20; toneMode = 1.0; }
+    }
+
+    float s1dx = ax + 0.18 - uYawPitch.x * 0.45;
+    float s1dy = ay + 0.16 - uYawPitch.y * 0.45;
+    float s2dx = ax - 0.24 - uYawPitch.x * 0.35;
+    float s2dy = ay - 0.12 - uYawPitch.y * 0.35;
+    float glint = min(1.0,
+      exp(-(s1dx * s1dx + s1dy * s1dy) / 0.0040) +
+      0.88 * exp(-(s2dx * s2dx + s2dy * s2dy) / 0.0016)
+    );
+    if (glint > 0.28) { toneMode = 0.0; lum = min(1.0, max(lum, glint * 1.05)); }
+
+    float tearBand = sstep(lowerY - 0.055, lowerY - 0.005, ty) *
+                     sstep(lowerY + 0.02, lowerY - 0.01, ty);
+    if (tearBand > 0.05) {
+      float tear = min(1.0, tearBand * (0.55 + uTearGlow * 0.9));
+      if (tear > 0.30) { toneMode = 0.0; lum = max(lum, tear * 0.95); }
+      else if (tear > 0.12) { toneMode = 2.0; lum = max(lum, tear * 0.85); mixWhite = min(1.0, tear * 1.4); }
+    }
+
+    if (uBlinkVel > 0.01) {
+      float nearUpper = sstep(upperY + 0.10, upperY, ty);
+      float nearLower = sstep(lowerY - 0.10, lowerY, ty);
+      float smear = max(nearUpper, nearLower) * uBlinkVel * 0.30;
+      if (smear > 0.05) {
+        lum = min(1.0, lum + smear * 0.45);
+        if (toneMode < 0.5 && smear > 0.25) { toneMode = 2.0; mixWhite = min(1.0, smear * 1.2); }
+      }
+    }
+
+    float lidSh = sstep(0.0, 0.14, ty - upperY) * sstep(0.0, 0.06, lowerY - ty);
+    lum *= 0.26 + 0.74 * lidSh;
+  } else {
+    bool inkBlack = false;
+    if (abx < 1.48) {
+      float rimScale = 0.65 + 0.35 * arch;
+      if (abs(ty - upperY) < 0.042 * rimScale || abs(ty - lowerY) < 0.032 * rimScale) {
+        inkBlack = true;
+      } else if (ty <= upperY + 0.04 && ty > upperY - 0.38 * (0.35 + 0.65 * arch) && abx < 1.42) {
+        if (lashU > 0.28 + (upperY - ty) * 1.95) inkBlack = true;
+      } else if (ty >= lowerY - 0.03 && ty < lowerY + 0.30 * (0.35 + 0.65 * arch) && abx < 1.40) {
+        if (lashL > 0.38 + (ty - lowerY) * 2.25) inkBlack = true;
+      }
+    }
+    if (!inkBlack) {
+      float nearEye = sstep(2.45, 1.35, abs(ax)) * sstep(1.85, 0.95, abs(ay));
+      float sLum = 0.0;
+      if (nearEye > 0.01) {
+        float midLid = (upperY + lowerY) * 0.5;
+        float pullSign = tanh((ty - midLid) * 8.0); // <-- Sekarang jalan
+        float vShift = uBlinkPull * pullSign * pullMask;
+
+        float uTex = clamp(0.50 + ax * 0.30, 0.02, 0.98);
+        float vTex = clamp(0.50 + ay * 0.40 + vShift, 0.02, 0.98);
+        vec3 texCol = vec3(0.35, 0.08, 0.09);
+        if (uTexReady > 0.5) {
+          texCol = texture2D(uEyeTex, vec2(uTex, vTex)).rgb;
+        }
+        float sr = texCol.r, sg = texCol.g, sb = texCol.b;
+        float refSkin = 0.30 * sr + 0.50 * sg + 0.20 * sb + 0.18 * skinN;
+        float outerSkin = skinN * 0.54;
+        sLum = min(1.0, (refSkin * nearEye + outerSkin * (1.0 - nearEye)) * vignette);
+      } else {
+        sLum = min(1.0, skinN * 0.52 * vignette);
+      }
+
+      if (sLum > 0.63) { toneMode = 0.0; lum = 0.86 * vignette; }
+      else if (sLum > 0.27) { toneMode = 1.0; lum = max(0.16, min(0.62, sLum * 0.76 * (1.0 + 0.16 * uThreat))); }
+    }
+  }
+
+  /* ---------- GLITCH ROW ---------- */
+  float rowIdx = cellIdx.y;
+  float glitchRow = step(0.5, fract(sin(rowIdx * 91.7 + floor(uTime * 48.0) * 13.1) * 43758.5));
+  if (uGlitch > 0.05 && glitchRow > 0.5 && mod(rowIdx, 3.0) < 0.5) {
+    lum = min(1.0, lum + uGlitch * 0.45);
+    if (toneMode < 0.5) { toneMode = 2.0; mixWhite = 0.55; }
+  }
+
+  /* ---------- GRAIN ---------- */
+  float grain = (hashNoise(cellIdx, 7.3) - 0.5) * 0.14;
+  float grainAmt = mix(0.62, 0.14, uAntiFlicker);
+  float density = clamp(lum + grain * grainAmt, 0.0, 1.0);
+
+  /* ---------- ATLAS LOOKUP ---------- */
+  int chIdx = int(density * 56.0);
+  int palIdx;
+  if (toneMode < 0.5) {
+    palIdx = int(clamp(lum, 0.0, 1.0) * 15.0);
+  } else if (toneMode < 1.5 || lum < 0.48) {
+    palIdx = 16 + int(clamp(lum, 0.0, 1.0) * 15.0);
+  } else {
+    float effMix = mixWhite * min(1.0, (lum - 0.35) / 0.65);
+    palIdx = 32 + int(clamp(effMix, 0.0, 1.0) * 15.0);
+  }
+
+  vec2 subCellPx = fragPx - cellIdx * cellPx;
+  vec2 subCellUv = subCellPx / cellPx;
+  vec2 atlasUv = (vec2(float(chIdx), float(palIdx)) + subCellUv) / vec2(uAtlasCols, uAtlasRows);
+  float glyphA = texture2D(uAtlas, atlasUv).a;
+
+  if (density <= 0.10 || chIdx == 0) glyphA = 0.0;
+
+  /* ---------- PALET ---------- */
+  vec3 col;
+  float dim = mix(1.0, 0.78, uAntiFlicker);
+  if (toneMode < 0.5) {
+    float k = (0.16 + clamp(lum, 0.0, 1.0) * 0.78) * dim;
+    col = vec3(k * 0.95, k * 0.96, k * 0.99);
+  } else if (toneMode < 1.5 || lum < 0.48) {
+    float k = (0.14 + clamp(lum, 0.0, 1.0) * 0.88) * mix(1.0, 0.86, uAntiFlicker);
+    col = vec3(
+      min(1.0, uAccent.r * k),
+      min(1.0, (uAccent.g + 0.015) * k),
+      min(1.0, (uAccent.b + 0.020) * k)
+    );
+  } else {
+    float m = clamp(mixWhite * min(1.0, (lum - 0.35) / 0.65), 0.0, 1.0);
+    col = vec3(
+      min(1.0, (uAccent.r * 0.94 * (1.0 - m) + 0.88 * m) * dim),
+      min(1.0, ((uAccent.g + 0.02) * (1.0 - m) + 0.89 * m) * dim),
+      min(1.0, ((uAccent.b + 0.025) * (1.0 - m) + 0.92 * m) * dim)
+    );
+  }
+
+  vec3 bg = vec3(0.0118, 0.0118, 0.0157);
+  gl_FragColor = vec4(mix(bg, col, glyphA), 1.0);
+}
+`;
+
+            /* ---------- COMPILE SHADER ---------- */
+            function compileShader(type, src, label) {
+                const s = gl.createShader(type);
+                gl.shaderSource(s, src);
+                gl.compileShader(s);
+                if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+                    const log = gl.getShaderInfoLog(s);
+                    showError("SHADER COMPILE ERROR (" + label + "):\n" + log);
+                    return null;
+                }
+                return s;
+            }
+            const vs = compileShader(gl.VERTEX_SHADER, VERT, "vertex");
+            const fs = compileShader(gl.FRAGMENT_SHADER, FRAG, "fragment");
+            if (!vs || !fs) return;
+            const prog = gl.createProgram();
+            gl.attachShader(prog, vs);
+            gl.attachShader(prog, fs);
+            gl.linkProgram(prog);
+            if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+                showError("LINK ERROR:\n" + gl.getProgramInfoLog(prog));
+                return;
+            }
+            gl.useProgram(prog);
+
+            /* ---------- FULLSCREEN QUAD ---------- */
+            const buf = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+            const aPos = gl.getAttribLocation(prog, "aPos");
+            if (aPos < 0) {
+                showError("aPos attribute not found — shader mungkin di-optimize.");
+                return;
+            }
+            gl.enableVertexAttribArray(aPos);
+            gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+            /* ---------- UNIFORMS ---------- */
+            const U = {};
+            [
+                "uRes", "uTime", "uYawPitch", "uPupil", "uLidOpen", "uBlinkVel",
+                "uGlitch", "uAudioBass", "uAccent", "uEyeSize", "uCols", "uRows",
+                "uTearGlow", "uAntiFlicker", "uThreat", "uProximity", "uBlinkPull",
+                "uAtlas", "uAtlasCols", "uAtlasRows", "uEyeTex", "uTexReady"
+            ].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+
+            /* ---------- STATE LAYOUT ---------- */
+            let W = 0, H = 0, eyeRows = 120;
+            let cellWjs = 8, cellHjs = 12;
+
+            /* ---------- GLYPH ATLAS ---------- */
+            const PAL_GRAY = 16, PAL_ACC = 16, PAL_MIX = 16;
+            const PAL_TOTAL = PAL_GRAY + PAL_ACC + PAL_MIX;
+
+            const atlasCanvas = document.createElement("canvas");
+            const atlasCtx = atlasCanvas.getContext("2d");
+            let atlasTex = null;
+            let atlasCols = 1, atlasRows = 1;
+
+            function buildGlyphAtlas() {
+                const ramp = cfg.antiFlicker ? RAMP_SOFT : RAMP_RAW;
+                const rampLen = ramp.length;
+                const cellW = Math.max(8, Math.ceil(cellWjs));
+                const cellH = Math.max(12, Math.ceil(cellHjs));
+                atlasCols = rampLen;
+                atlasRows = PAL_TOTAL;
+                atlasCanvas.width = rampLen * cellW;
+                atlasCanvas.height = PAL_TOTAL * cellH;
+
+                atlasCtx.clearRect(0, 0, atlasCanvas.width, atlasCanvas.height);
+                atlasCtx.font = `${cfg.antiFlicker ? "" : "bold "}${Math.round(cellH * 1.08)}px Consolas, "Courier New", monospace`;
+                atlasCtx.textBaseline = "top";
+                atlasCtx.textAlign = "left";
+                atlasCtx.fillStyle = "#fff";
+
+                for (let p = 0; p < PAL_TOTAL; p++) {
+                    const py = p * cellH;
+                    for (let i = 1; i < rampLen; i++) {
+                        atlasCtx.fillText(ramp[i], i * cellW, py);
+                    }
+                }
+
+                if (atlasTex) gl.deleteTexture(atlasTex);
+                atlasTex = gl.createTexture();
+                gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+                gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasCanvas);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            }
+
+            /* ---------- EYE TEXTURE ---------- */
+            let eyeTex = null;
+            let eyeTexReady = 0.0;
+            const img = new Image();
+            img.onload = () => {
+                const oc = document.createElement("canvas");
+                const texW = Math.min(768, img.naturalWidth || 736);
+                const texH = Math.min(768, img.naturalHeight || 736);
+                oc.width = texW;
+                oc.height = texH;
+                const octx = oc.getContext("2d");
+                octx.drawImage(img, 0, 0, texW, texH);
+
+                if (eyeTex) gl.deleteTexture(eyeTex);
+                eyeTex = gl.createTexture();
+                gl.bindTexture(gl.TEXTURE_2D, eyeTex);
+                gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, oc);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                eyeTexReady = 1.0;
+                console.log("ref_crimson_eye.jpg loaded:", texW, "x", texH);
+            };
+            img.onerror = () => {
+                console.warn("ref_crimson_eye.jpg gagal load — pakai warna fallback");
+                eyeTex = null;
+                eyeTexReady = 0.0;
+            };
+            img.src = "ref_crimson_eye.jpg";
+
+            /* ---------- RESIZE ---------- */
+            function resize() {
+                const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+                W = Math.max(2, Math.floor((window.innerWidth || 800) * dpr));
+                H = Math.max(2, Math.floor((window.innerHeight || 600) * dpr));
+                canvas.width = W;
+                canvas.height = H;
+                gl.viewport(0, 0, W, H);
+
+                cellWjs = W / cfg.asciiDetail;
+                cellHjs = cellWjs * 1.46;
+                eyeRows = Math.max(40, Math.ceil(H / cellHjs));
+                buildGlyphAtlas();
+            }
+            window.addEventListener("resize", resize);
+            resize();
+
+            /* ---------- WALLPAPER ENGINE HOOKS ---------- */
+            window.wallpaperPropertyListener = {
+                applyUserProperties(props) {
+                    let needAtlas = false, needResize = false;
+                    if (props.accentcolor?.value) {
+                        const parts = props.accentcolor.value.split(" ").map(Number);
+                        if (parts.length === 3 && !parts.some(Number.isNaN)) cfg.accent = parts;
+                    }
+                    if (props.asciidetail) {
+                        const val = Math.max(160, Math.min(420, Math.round(Number(props.asciidetail.value) || 300)));
+                        if (val !== cfg.asciiDetail) { cfg.asciiDetail = val; needResize = true; }
+                    }
+                    if (props.eyesize) {
+                        const val = Math.max(0.40, Math.min(1.20, Number(props.eyesize.value) || 0.72));
+                        if (Math.abs(val - cfg.eyeSize) > 0.001) { cfg.eyeSize = val; needResize = true; }
+                    }
+                    if (props.mousesensitivity) cfg.mouseSens = Number(props.mousesensitivity.value) || 1.0;
+                    if (props.autoblink !== undefined) cfg.autoBlink = Boolean(props.autoblink.value);
+                    if (props.blinkspeed) cfg.blinkSpeed = Math.max(0.15, Math.min(2.5, Number(props.blinkspeed.value) || 0.55));
+                    if (props.blinkinterval) cfg.blinkInterval = Math.max(1.5, Math.min(25.0, Number(props.blinkinterval.value) || 8.0));
+                    if (props.audioreactive !== undefined) cfg.audioReactive = Boolean(props.audioreactive.value);
+                    if (props.showcodebg !== undefined) cfg.showCodeBg = Boolean(props.showcodebg.value);
+                    if (props.antiflicker !== undefined) {
+                        const val = Boolean(props.antiflicker.value);
+                        if (val !== cfg.antiFlicker) { cfg.antiFlicker = val; needAtlas = true; }
+                    }
+                    if (needResize) resize();
+                    else if (needAtlas) buildGlyphAtlas();
+                }
+            };
+
+            /* ---------- AUDIO ---------- */
+            let glitchPulse = 0.0;
+            let audioBass = 0.0, prevBass = 0.0;
+            if (window.wallpaperRegisterAudioListener) {
+                window.wallpaperRegisterAudioListener((arr) => {
+                    if (!cfg.audioReactive || !arr || arr.length < 16) return;
+                    let sum = 0;
+                    for (let i = 0; i < 10; i++) sum += arr[i] + arr[i + 64];
+                    const bass = Math.min(1.5, sum / 14.0);
+                    const jump = bass - prevBass;
+                    prevBass = bass;
+                    audioBass = bass;
+                    if (jump > 0.28 && glitchPulse < 0.35) glitchPulse = Math.min(1.0, jump * 1.45);
+                });
+            }
+
+            /* ---------- POINTER ---------- */
+            let targetMX = 0, targetMY = 0;
+            let lastMoveTime = performance.now() * 0.001;
+            let clickPulse = 0.0;
+            let blinkT = -1.0, nextBlink = 5.5;
+
+            function updatePointer(cx, cy) {
+                targetMX = Math.max(-1, Math.min(1, (cx / window.innerWidth) * 2 - 1));
+                targetMY = Math.max(-1, Math.min(1, (cy / window.innerHeight) * 2 - 1));
+                lastMoveTime = performance.now() * 0.001;
+            }
+            window.addEventListener("mousemove", (e) => updatePointer(e.clientX, e.clientY));
+            window.addEventListener("mousedown", () => { blinkT = 0; clickPulse = 1; glitchPulse = 0.85; });
+            window.addEventListener("touchmove", (e) => {
+                if (e.touches.length) updatePointer(e.touches[0].clientX, e.touches[0].clientY);
+            }, { passive: true });
+            window.addEventListener("touchstart", (e) => {
+                if (e.touches.length) updatePointer(e.touches[0].clientX, e.touches[0].clientY);
+                blinkT = 0; clickPulse = 1; glitchPulse = 0.75;
+            }, { passive: true });
+
+            /* ---------- SPRING ---------- */
+            let yaw = 0, pitch = 0, vyaw = 0, vpitch = 0, pupilScale = 1.0;
+            let tearGlow = 0.0;
+            let prevTime = performance.now() * 0.001;
+
+            /* ---------- FRAME ---------- */
+            function frame(nowMs) {
+                const t = nowMs * 0.001;
+                const dt = Math.min(0.05, Math.max(0.001, t - prevTime));
+                prevTime = t;
+
+                let mx = targetMX, my = targetMY;
+                if (t - lastMoveTime > 6.0) {
+                    mx = Math.sin(t * 0.45) * 0.46 + Math.cos(t * 0.95) * 0.14;
+                    my = Math.cos(t * 0.36) * 0.28;
+                }
+
+                if (cfg.autoBlink && t > nextBlink && blinkT < 0) {
+                    blinkT = 0;
+                    const jitter = (Math.sin(t * 1.9) * 0.5 + 0.5) * (cfg.blinkInterval * 0.45);
+                    nextBlink = t + cfg.blinkInterval + jitter;
+                }
+                let manualBlink = 0.0;
+                let blinkVel = 0.0;
+                if (blinkT >= 0) {
+                    const blinkDur = 0.25 / Math.max(0.15, cfg.blinkSpeed);
+                    blinkT += dt;
+                    if (blinkT < blinkDur) {
+                        const u = blinkT / blinkDur;
+                        if (u < 0.34) manualBlink = Math.sin((u / 0.34) * Math.PI * 0.5);
+                        else if (u < 0.44) manualBlink = 1.0;
+                        else manualBlink = Math.sin((1.0 - (u - 0.44) / 0.56) * Math.PI * 0.5);
+                        blinkVel = Math.abs(Math.sin(u * Math.PI));
+                    } else blinkT = -1;
+                }
+
+                clickPulse = Math.max(0, clickPulse - dt * 2.2);
+                glitchPulse = Math.max(0, glitchPulse - dt * 3.5);
+
+                const saccX = cfg.antiFlicker ? 0 : (0.005 * Math.sin(t * 2.1) + 0.0025 * Math.cos(t * 4.7));
+                const saccY = cfg.antiFlicker ? 0 : (0.004 * Math.cos(t * 1.9) + 0.0020 * Math.sin(t * 4.1));
+                const sens = cfg.mouseSens;
+                const desYaw = Math.max(-0.62, Math.min(0.62, mx * 0.56 * sens + saccX));
+                const desPitch = Math.max(-0.46, Math.min(0.46, my * 0.44 * sens + saccY));
+                const stiff = cfg.antiFlicker ? 38 : 72;
+                const damp = cfg.antiFlicker ? 13 : 15;
+                vyaw += ((desYaw - yaw) * stiff - vyaw * damp) * dt;
+                vpitch += ((desPitch - pitch) * stiff - vpitch * damp) * dt;
+                yaw += vyaw * dt;
+                pitch += vpitch * dt;
+
+                const distC = Math.hypot(mx, my);
+                const proximity = Math.max(0, Math.min(1, 1.0 - distC / 0.85));
+                const threat = Math.min(1.25, proximity * 0.85 + clickPulse * 0.9 + (cfg.audioReactive ? audioBass * 0.4 : 0));
+                const desPupil = 1.12 - 0.46 * proximity - 0.25 * clickPulse;
+                pupilScale += (desPupil - pupilScale) * Math.min(1.0, dt * 10.0);
+
+                const baseOpen = 0.72 - 0.14 * clickPulse - 0.06 * proximity;
+                const lidOpen = Math.max(0.0, Math.min(0.88, baseOpen * (1.0 - manualBlink)));
+
+                const tearTarget = Math.max(0, pitch) * 1.2 + manualBlink * 0.5;
+                tearGlow += (tearTarget - tearGlow) * Math.min(1.0, dt * 8.0);
+
+                const blinkPull = (0.72 - lidOpen) * 0.20;
+
+                gl.clearColor(0.0118, 0.0118, 0.0157, 1.0);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+
+                gl.activeTexture(gl.TEXTURE0);
+                gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+                gl.uniform1i(U.uAtlas, 0);
+
+                gl.activeTexture(gl.TEXTURE1);
+                gl.bindTexture(gl.TEXTURE_2D, eyeTex || atlasTex);
+                gl.uniform1i(U.uEyeTex, 1);
+
+                gl.uniform2f(U.uRes, W, H);
+                gl.uniform1f(U.uTime, t);
+                gl.uniform2f(U.uYawPitch, yaw, pitch);
+                gl.uniform1f(U.uPupil, pupilScale);
+                gl.uniform1f(U.uLidOpen, lidOpen);
+                gl.uniform1f(U.uBlinkVel, blinkVel);
+                gl.uniform1f(U.uGlitch, glitchPulse);
+                gl.uniform1f(U.uAudioBass, audioBass);
+                gl.uniform3f(U.uAccent, cfg.accent[0], cfg.accent[1], cfg.accent[2]);
+                gl.uniform1f(U.uEyeSize, cfg.eyeSize);
+                gl.uniform1f(U.uCols, cfg.asciiDetail);
+                gl.uniform1f(U.uRows, eyeRows);
+                gl.uniform1f(U.uTearGlow, tearGlow);
+                gl.uniform1f(U.uAntiFlicker, cfg.antiFlicker ? 1.0 : 0.0);
+                gl.uniform1f(U.uThreat, threat);
+                gl.uniform1f(U.uProximity, proximity);
+                gl.uniform1f(U.uBlinkPull, blinkPull);
+                gl.uniform1f(U.uAtlasCols, atlasCols);
+                gl.uniform1f(U.uAtlasRows, atlasRows);
+                gl.uniform1f(U.uTexReady, eyeTexReady);
+
+                gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+                requestAnimationFrame(frame);
+            }
+
+            requestAnimationFrame(frame);
+        })();
+    </script>
+</body>
+
+</html>
